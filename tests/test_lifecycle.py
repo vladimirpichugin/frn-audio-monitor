@@ -1,14 +1,64 @@
 import json
+import multiprocessing as mp
 import time
+from functools import partial
 from pathlib import Path
 
 import pytest
 
 from frn.recovery import Supervisor
 from frn.settings import Settings
+from frn.worker import STOP
 
 
-def unplugged_then_connected(pipe, mode, settings):
+def stalled_worker(release, observed, pipe, mode, settings, control):
+    pipe.send(("running", (44100, 1, 48000, 2, 20, 20)))
+    release.wait(10)
+    observed.value = control.value
+    time.sleep(15)
+
+
+def test_stalled_worker_cannot_block_volume_or_stop(monkeypatch):
+    release = mp.Event()
+    observed = mp.RawValue("i", -2)
+    monkeypatch.setattr("frn.recovery.worker", partial(stalled_worker, release, observed))
+    now = [10.0]
+    bridge = Supervisor(Settings(), lambda *_: None, lambda: now[0])
+    try:
+        bridge.start()
+        deadline = time.monotonic() + 10
+        while not bridge.connected and time.monotonic() < deadline:
+            bridge.tick()
+            time.sleep(0.01)
+        assert bridge.connected and not bridge.pipe.writable
+        for i in range(10000):
+            bridge.settings.volume = i % 101
+            bridge.volume()
+        release.set()
+        deadline = time.monotonic() + 3
+        while observed.value == -2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert observed.value == bridge.settings.volume
+        bridge.settings.muted = True
+        bridge.volume()
+        assert bridge.control.value == 0
+        bridge.stop()
+        now[0] += 1
+        bridge.stop()
+        bridge.volume()
+        assert bridge.control.value == STOP and bridge.stop_by == 12
+        now[0] = 12.1
+        bridge.tick()
+        bridge.process.join(3)
+        assert not bridge.process.is_alive()
+        bridge.tick()
+        assert bridge.retry_at is None and bridge.process is None
+    finally:
+        release.set()
+        bridge.close()
+
+
+def unplugged_then_connected(pipe, mode, settings, control):
     marker = Path(settings.source)
     try:
         if not marker.exists():
@@ -16,8 +66,8 @@ def unplugged_then_connected(pipe, mode, settings):
             pipe.send(("error", "USB отключено"))
             return
         pipe.send(("running", (44100, 1, 48000, 2, 20, 20)))
-        while pipe.recv()[0] != "stop":
-            pass
+        while control.value != STOP:
+            time.sleep(0.01)
     finally:
         pipe.close()
 

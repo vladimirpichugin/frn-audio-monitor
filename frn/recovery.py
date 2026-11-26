@@ -4,7 +4,7 @@ import logging
 import multiprocessing as mp
 from time import monotonic
 
-from .worker import worker
+from .worker import STOP, worker
 
 
 class Supervisor:
@@ -12,7 +12,7 @@ class Supervisor:
         self.settings = settings
         self.notify = notify
         self.clock = clock
-        self.process = self.pipe = None
+        self.process = self.pipe = self.control = None
         self.wanted = False
         self.mode = ""
         self.retry_at = None
@@ -32,13 +32,18 @@ class Supervisor:
         self.connected = False
         self.last_message = self.clock()
         self.notify("state", "Поиск устройств…" if mode == "scan" else "Подключение…")
-        self.pipe, child = mp.Pipe()
-        self.process = mp.Process(target=worker, args=(child, mode, self.settings), daemon=True)
+        self.pipe, child = mp.Pipe(duplex=False)
+        # One writer, one aligned signed byte on Windows. UI writes never wait for a reader.
+        self.control = mp.RawValue("b", 0)
+        self.volume()
+        self.process = mp.Process(
+            target=worker, args=(child, mode, self.settings, self.control), daemon=True
+        )
         try:
             self.process.start()
         except Exception as exc:
             self.pipe.close()
-            self.process = self.pipe = None
+            self.process = self.pipe = self.control = None
             self.failure = str(exc)
             self._finished()
         finally:
@@ -55,22 +60,17 @@ class Supervisor:
         self.errors = 0
         self._launch("run")
 
-    def _send(self, command, value=None):
-        try:
-            self.pipe.send((command, value))
-        except (EOFError, OSError):
-            pass
-
     def volume(self):
-        if self.connected and self.pipe:
-            self._send("volume", (self.settings.volume, self.settings.muted))
+        if self.control is not None and self.stop_by is None:
+            self.control.value = 0 if self.settings.muted else self.settings.volume
 
     def stop(self):
         self.wanted = False
         self.retry_at = None
         if self.process:
-            self._send("stop")
-            self.stop_by = self.clock() + 2
+            if self.stop_by is None:
+                self.stop_by = self.clock() + 2
+            self.control.value = STOP
             self.notify("state", "Остановка…")
         else:
             self.notify("state", "Остановлен")
@@ -81,8 +81,11 @@ class Supervisor:
             if topic == "invalid":
                 self.wanted = False
             self.failure = value
-            self.stop_by = self.clock() + 2
+            if self.stop_by is None:
+                self.stop_by = self.clock() + 2
         elif topic == "running":
+            if not self.wanted:
+                return
             self.connected = True
             logging.info(
                 "Мост запущен: %s → %s, параметры %s, буфер %s мс",
@@ -91,7 +94,6 @@ class Supervisor:
                 value,
                 self.settings.buffer_ms,
             )
-            self.volume()
             self.notify("running", value)
         elif topic == "stats":
             current = (value["under"], value["over"], value["flags"])
@@ -153,7 +155,7 @@ class Supervisor:
             self.process.join()
             self.process.close()
             self.pipe.close()
-            self.process = self.pipe = None
+            self.process = self.pipe = self.control = None
             self._finished()
         elif self.stop_by is not None:
             if self.clock() >= self.stop_by:
@@ -171,7 +173,7 @@ class Supervisor:
                 self.process.join(2)
             self.process.close()
             self.pipe.close()
-            self.process = self.pipe = None
+            self.process = self.pipe = self.control = None
             if self.mode == "run":
                 logging.info("Мост остановлен при выходе")
         self._log_counts()

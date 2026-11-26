@@ -1,6 +1,7 @@
 import pytest
 
 from frn.devices import match_devices, resolve
+from frn.settings import Settings
 
 
 def record(name, index, loop=False):
@@ -52,3 +53,27 @@ def test_prevent_reverse_route_to_gateway():
     devices, _ = match_devices([("p", "PC"), ("u", "Динамики (USB Audio Device)")], records)
     with pytest.raises(ValueError, match="радиошлюза"):
         resolve(devices, "p", "u")
+
+
+def test_saved_gateway_remains_protected_after_rename_reindex_and_source_change(tmp_path):
+    path = tmp_path / "settings.json"
+    path.write_text('{"source":"rig","output":"pc"}')
+    settings = Settings.load(path)
+    settings.source = "pc"
+    settings.remember_gateway(settings.source)
+    settings.save_changes(path, {"source"})
+    protected = Settings.load(path).gateway_ids
+    records = [record("Speakers", 5), record("Speakers", 6, True), record("FRN TX", 8)]
+    devices, _ = match_devices([("pc", "Speakers"), ("rig", "FRN TX")], records)
+    with pytest.raises(ValueError, match="радиошлюза"):
+        resolve(devices, "pc", "rig", protected)
+
+
+def test_adapter_name_protects_renamed_usb_before_assignment():
+    devices, _ = match_devices(
+        [("pc", "Speakers"), ("rig", "FRN TX")],
+        [record("Speakers", 0), record("Speakers", 1, True), record("FRN TX", 2)],
+        {"rig": "USB Audio Device"},
+    )
+    with pytest.raises(ValueError, match="радиошлюза"):
+        resolve(devices, "pc", "rig")

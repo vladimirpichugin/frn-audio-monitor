@@ -1,25 +1,29 @@
 """A disposable worker owns PortAudio and COM, including driver shutdown."""
 
 from contextlib import ExitStack
-from time import monotonic
+from time import monotonic, sleep
 
 from .devices import enumerate_devices, resolve
 
+STOP = -1
 
-def worker(pipe, mode, settings):
+
+def worker(pipe, mode, settings, control):
     try:
         import pyaudiowpatch as pa
 
         with pa.PyAudio() as audio:
             devices, skipped = enumerate_devices(audio)
             pipe.send(("devices", (devices, skipped)))
-            if mode == "run":
+            if mode == "run" and control.value != STOP:
                 try:
-                    source, output = resolve(devices, settings.source, settings.output)
+                    source, output = resolve(
+                        devices, settings.source, settings.output, settings.gateway_ids
+                    )
                 except ValueError as exc:
                     pipe.send(("invalid", str(exc)))
                     return
-                stream(audio, pipe, settings, source, output)
+                stream(audio, pipe, settings, source, output, control)
     except (EOFError, BrokenPipeError):
         return
     except Exception as exc:
@@ -31,7 +35,7 @@ def worker(pipe, mode, settings):
         pipe.close()
 
 
-def stream(audio, pipe, settings, source, output):
+def stream(audio, pipe, settings, source, output, control):
     import pyaudiowpatch as pa
     from pycaw.utils import AudioUtilities
 
@@ -46,13 +50,13 @@ def stream(audio, pipe, settings, source, output):
         min(2, output.channels),
         settings.buffer_ms,
     )
-    buffer.volume(settings.volume, settings.muted)
 
     def capture(data, frames, times, status):
         buffer.put(front_pair(data, source.capture_channels), status)
         return None, pa.paContinue
 
     def render(data, frames, times, status):
+        buffer.volume(control.value, False)
         return to_speakers(buffer.take(frames, status), output.channels), pa.paContinue
 
     with ExitStack() as stack:
@@ -80,6 +84,8 @@ def stream(audio, pipe, settings, source, output):
                 stream_callback=render,
             )
         )
+        if control.value == STOP:
+            return
         inp.start_stream()
         out.start_stream()
         pipe.send(
@@ -95,14 +101,8 @@ def stream(audio, pipe, settings, source, output):
                 ),
             )
         )
-        next_check = next_stats = monotonic()
-        while True:
-            if pipe.poll(max(0, next_stats - monotonic())):
-                command, value = pipe.recv()
-                if command == "stop":
-                    return
-                if command == "volume":
-                    buffer.volume(*value)
+        next_check = monotonic()
+        while control.value != STOP:
             now = monotonic()
             if now >= next_check:
                 if now - next_check > 6:
@@ -115,6 +115,5 @@ def stream(audio, pipe, settings, source, output):
                         "Поток WASAPI остановлен или устройство перестало принимать звук."
                     )
                 next_check = now + 1
-            if now >= next_stats:
-                pipe.send(("stats", buffer.snapshot()))
-                next_stats = now + 0.15
+            pipe.send(("stats", buffer.snapshot()))
+            sleep(0.15)

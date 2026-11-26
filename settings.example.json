@@ -3,6 +3,7 @@
   "output": "",
   "source_name": "",
   "output_name": "",
+  "gateway_ids": [],
   "buffer_ms": 30,
   "volume": 50,
   "muted": false,

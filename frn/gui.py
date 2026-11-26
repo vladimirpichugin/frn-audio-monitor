@@ -7,7 +7,6 @@ from tkinter import messagebox, ttk
 import pystray
 from PIL import ImageTk
 
-from .devices import gateway_output
 from .recovery import Supervisor
 from .settings import BUFFER_MS, RETRY_SECONDS, Settings
 from .windows import APP, icon_image, launches_at_login, set_launch_at_login
@@ -27,10 +26,11 @@ class Window:
         self.actions = queue.SimpleQueue()
         self.tray = None
         self.save_job = None
+        self.changed_fields = set()
         self.status = tk.StringVar(value="Поиск устройств…")
         self.details = tk.StringVar(value="—")
         self.volume = tk.IntVar(value=self.settings.volume)
-        self.volume_text = tk.StringVar()
+        self.volume_text = tk.StringVar(value=f"{self.settings.volume} %")
         self.muted = tk.BooleanVar(value=self.settings.muted)
         self.reconnect = tk.BooleanVar(value=self.settings.reconnect)
         self.login = tk.BooleanVar(value=launches_at_login())
@@ -45,7 +45,6 @@ class Window:
         root.iconphoto(True, self.image)
         self.draw()
         root.protocol("WM_DELETE_WINDOW", self.close)
-        self.on_volume()
         self.bridge.scan()
         self.tick()
 
@@ -154,12 +153,13 @@ class Window:
         root.minsize(root.winfo_reqwidth(), root.winfo_reqheight())
 
     def set_options(self, event=None):
-        self.settings.buffer_ms = int(self.buffer_ms.get())
-        self.settings.retry_seconds = int(self.retry.get())
-        self.settings.reconnect = self.reconnect.get()
+        self.edit_settings(
+            buffer_ms=int(self.buffer_ms.get()),
+            retry_seconds=int(self.retry.get()),
+            reconnect=self.reconnect.get(),
+        )
         if not self.settings.reconnect and self.bridge.retry_at is not None:
             self.bridge.stop()
-        self.schedule_save()
 
     def set_login(self):
         try:
@@ -171,35 +171,51 @@ class Window:
     def on_volume(self, value=None):
         if value is not None:
             self.volume.set(round(float(value)))
-        self.settings.volume = self.volume.get()
-        self.settings.muted = self.muted.get()
+        self.edit_settings(volume=self.volume.get(), muted=self.muted.get())
         self.volume_text.set(f"{self.settings.volume} %")
         self.bridge.volume()
-        self.schedule_save()
 
-    def schedule_save(self):
+    def edit_settings(self, **changes):
+        changed = {k for k, v in changes.items() if getattr(self.settings, k) != v}
+        if not changed:
+            return
+        for key in changed:
+            setattr(self.settings, key, changes[key])
+        self.changed_fields.update(changed)
         if self.save_job:
             self.root.after_cancel(self.save_job)
         self.save_job = self.root.after(350, self.save)
 
     def save(self):
         self.save_job = None
+        if not self.changed_fields:
+            return
         try:
-            self.settings.save(self.config_path)
-        except OSError as exc:
+            self.settings.save_changes(self.config_path, self.changed_fields)
+            self.changed_fields.clear()
+        except (OSError, ValueError) as exc:
             self.status.set(f"Ошибка сохранения настроек · {exc}")
             logging.exception("Сохранение настроек")
 
     def populate(self):
+        available = {d.id for d in self.devices}
         for key, box in self.rows.items():
             selected = getattr(self.settings, key)
             old_name = getattr(self.settings, key + "_name")
             candidates = {
                 d.id: d.name
                 for d in self.devices
-                if (not gateway_output(d.name) if key == "output" else d.loopback is not None)
+                if (
+                    not d.is_gateway(self.settings.gateway_ids)
+                    if key == "output"
+                    else d.loopback is not None
+                )
             }
-            if selected and selected not in candidates:
+            if (
+                selected
+                and selected not in available
+                and (key == "source" or selected not in self.settings.gateway_ids)
+            ):
                 candidates[selected] = (old_name or selected) + " (недоступно)"
             self.names[key] = list(candidates)
             box.configure(values=list(candidates.values()))
@@ -207,13 +223,19 @@ class Window:
 
     def select(self, key):
         index = self.rows[key].current()
-        if index >= 0:
-            uid = self.names[key][index]
-            setattr(self.settings, key, uid)
-            device = next((d for d in self.devices if d.id == uid), None)
-            if device:
-                setattr(self.settings, key + "_name", device.name)
-        self.schedule_save()
+        if index < 0:
+            return
+        uid = self.names[key][index]
+        changes = {key: uid}
+        device = next((d for d in self.devices if d.id == uid), None)
+        if device:
+            changes[key + "_name"] = device.name
+        if key == "source":
+            self.settings.remember_gateway(uid)
+            if uid == self.settings.output:
+                changes.update(output="", output_name="")
+        self.edit_settings(**changes)
+        self.populate()
 
     def start(self):
         if not self.settings.source or not self.settings.output:
@@ -221,6 +243,23 @@ class Window:
         elif self.settings.source == self.settings.output:
             messagebox.showwarning(APP, "Источник и динамики совпадают. Выберите другой выход.")
         else:
+            # A transient read error at startup must not erase a previously assigned gateway.
+            try:
+                saved = Settings.load(self.config_path, strict=True)
+            except (OSError, ValueError) as exc:
+                messagebox.showerror(APP, f"Не удалось прочитать список защищённых выходов.\n{exc}")
+                return
+            for endpoint_id in saved.gateway_ids:
+                self.settings.remember_gateway(endpoint_id)
+            if self.settings.output in self.settings.gateway_ids or any(
+                d.id == self.settings.output and d.is_gateway(self.settings.gateway_ids)
+                for d in self.devices
+            ):
+                self.populate()
+                messagebox.showwarning(
+                    APP, "Выбран выход радиошлюза. Укажите динамики прослушивания."
+                )
+                return
             self.bridge.start()
 
     def on_event(self, topic, value):
@@ -279,6 +318,8 @@ class Window:
         self.root.withdraw()
 
     def close(self):
+        if self.save_job:
+            self.root.after_cancel(self.save_job)
         self.save()
         self.bridge.close()
         if self.tray:

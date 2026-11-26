@@ -6,7 +6,8 @@ import time
 
 import pyaudiowpatch as pa
 
-from frn.devices import gateway_output
+from frn.devices import enumerate_devices, resolve
+from frn.settings import Settings, data_dir
 
 
 def main():
@@ -17,25 +18,30 @@ def main():
     parser.add_argument("--mute", action="store_true", help="write silence for a routing test")
     args = parser.parse_args()
     with pa.PyAudio() as audio:
-        api = audio.get_host_api_info_by_type(pa.paWASAPI)["index"]
-        devices = [d for d in audio.get_device_info_generator() if d["hostApi"] == api]
-        sources = {d["index"]: d for d in devices if d["isLoopbackDevice"]}
-        outputs = {d["index"]: d for d in devices if d["maxOutputChannels"]}
-        for role, group in (("loopback", sources), ("output", outputs)):
-            for index, device in group.items():
-                print(role, index, device["name"], int(device["defaultSampleRate"]))
+        devices, _ = enumerate_devices(audio)
+        try:
+            protected = Settings.load(data_dir() / "settings.json", strict=True).gateway_ids
+        except (OSError, ValueError) as exc:
+            parser.error(f"Cannot read protected gateway IDs: {exc}")
+        sources = {d.loopback: d for d in devices if d.loopback is not None}
+        outputs = {d.output: d for d in devices if not d.is_gateway(protected)}
+        for index, device in sources.items():
+            print("loopback", index, device.name, device.capture_rate)
+        for index, device in outputs.items():
+            print("output", index, device.name, device.rate)
         if args.source is None and args.output is None:
             return
         if args.source not in sources or args.output not in outputs:
             parser.error("Choose both indices from the list")
-        source, sink = sources[args.source], outputs[args.output]
-        if gateway_output(sink["name"]):
-            parser.error("The gateway cannot be the monitoring output")
-        if sink["name"] in source["name"]:
-            parser.error("Loopback and output must be different endpoints")
-        rate, out_rate = int(source["defaultSampleRate"]), int(sink["defaultSampleRate"])
-        channels = min(2, source["maxInputChannels"])
-        out_channels = min(2, sink["maxOutputChannels"])
+        try:
+            source, sink = resolve(
+                devices, sources[args.source].id, outputs[args.output].id, protected
+            )
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        rate, out_rate = source.capture_rate, sink.rate
+        channels = min(2, source.capture_channels)
+        out_channels = min(2, sink.channels)
         if channels not in (1, 2) or out_channels not in (1, 2):
             parser.error("This probe supports mono/stereo")
         block = rate // 100
