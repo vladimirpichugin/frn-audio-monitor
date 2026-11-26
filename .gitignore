@@ -1,0 +1,24 @@
+.idea/
+.tools/
+.uv-cache/
+.venv/
+.qa/
+.pytest_cache/
+.ruff_cache/
+__pycache__/
+build/
+dist/
+
+# Local project documents and hardware acceptance records
+/task-*.md
+/HARDWARE-CHECKLIST.md
+*.local.md
+
+# User settings, environment variables and diagnostic logs
+settings.json
+settings.tmp
+.env
+.env.*
+!.env.example
+*.log
+*.log.[0-9]*

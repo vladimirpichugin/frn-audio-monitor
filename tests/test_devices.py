@@ -1,0 +1,54 @@
+import pytest
+
+from frn.devices import match_devices, resolve
+
+
+def record(name, index, loop=False):
+    return dict(
+        name=name + (" [Loopback]" if loop else ""),
+        index=index,
+        isLoopbackDevice=loop,
+        maxOutputChannels=0 if loop else 2,
+        maxInputChannels=2 if loop else 0,
+        defaultSampleRate=44100 if loop else 48000,
+    )
+
+
+def catalog(offset):
+    records = [
+        record("USB", offset),
+        record("USB", offset + 1, True),
+        record("Speakers", offset + 2),
+    ]
+    return match_devices([("a", "USB"), ("b", "Speakers")], records)[0]
+
+
+def test_reconnect_resolves_new_indices_and_rejects_new_endpoint_with_old_name():
+    assert resolve(catalog(0), "a", "b")[0].loopback == 1
+    assert resolve(catalog(18), "a", "b")[0].loopback == 19
+    with pytest.raises(OSError):
+        resolve(catalog(18), "old-usb", "b")
+
+
+def test_refuse_feedback_missing_and_ambiguous_routes():
+    with pytest.raises(ValueError):
+        resolve(catalog(0), "a", "a")
+    with pytest.raises(OSError):
+        resolve(catalog(0), "b", "a")
+    devices, skipped = match_devices([("x", "USB"), ("y", "USB")], [record("USB", 0)])
+    assert not devices and skipped == ["USB"]
+    devices, _ = match_devices([("x", "USB")], [record("USB", 0), record("USB", 1)])
+    assert not devices
+
+
+def test_capture_never_uses_a_microphone():
+    mic = dict(record("USB", 3), maxOutputChannels=0, maxInputChannels=2)
+    devices, _ = match_devices([("x", "USB")], [record("USB", 0), mic])
+    assert devices[0].loopback is None
+
+
+def test_prevent_reverse_route_to_gateway():
+    records = [record("PC", 0), record("PC", 1, True), record("Динамики (USB Audio Device)", 2)]
+    devices, _ = match_devices([("p", "PC"), ("u", "Динамики (USB Audio Device)")], records)
+    with pytest.raises(ValueError, match="радиошлюза"):
+        resolve(devices, "p", "u")

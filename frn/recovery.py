@@ -1,0 +1,177 @@
+"""Supervise the audio worker without blocking the GUI on a missing USB driver."""
+
+import logging
+import multiprocessing as mp
+from time import monotonic
+
+from .worker import worker
+
+
+class Supervisor:
+    def __init__(self, settings, notify, clock=monotonic):
+        self.settings = settings
+        self.notify = notify
+        self.clock = clock
+        self.process = self.pipe = None
+        self.wanted = False
+        self.mode = ""
+        self.retry_at = None
+        self.stop_by = None
+        self.failure = ""
+        self.errors = 0
+        self.counts = (0, 0, 0)
+        self.logged_counts = self.counts
+        self.log_time = 0.0
+        self.connected = False
+        self.last_message = 0.0
+
+    def _launch(self, mode):
+        self.mode, self.failure = mode, ""
+        self.counts = self.logged_counts = (0, 0, 0)
+        self.retry_at = self.stop_by = None
+        self.connected = False
+        self.last_message = self.clock()
+        self.notify("state", "Поиск устройств…" if mode == "scan" else "Подключение…")
+        self.pipe, child = mp.Pipe()
+        self.process = mp.Process(target=worker, args=(child, mode, self.settings), daemon=True)
+        try:
+            self.process.start()
+        except Exception as exc:
+            self.pipe.close()
+            self.process = self.pipe = None
+            self.failure = str(exc)
+            self._finished()
+        finally:
+            child.close()
+
+    def scan(self):
+        if self.process is None and not self.wanted:
+            self._launch("scan")
+
+    def start(self):
+        if self.process is not None or self.wanted:
+            return
+        self.wanted = True
+        self.errors = 0
+        self._launch("run")
+
+    def _send(self, command, value=None):
+        try:
+            self.pipe.send((command, value))
+        except (EOFError, OSError):
+            pass
+
+    def volume(self):
+        if self.connected and self.pipe:
+            self._send("volume", (self.settings.volume, self.settings.muted))
+
+    def stop(self):
+        self.wanted = False
+        self.retry_at = None
+        if self.process:
+            self._send("stop")
+            self.stop_by = self.clock() + 2
+            self.notify("state", "Остановка…")
+        else:
+            self.notify("state", "Остановлен")
+
+    def _handle(self, topic, value):
+        self.last_message = self.clock()
+        if topic in ("error", "invalid"):
+            if topic == "invalid":
+                self.wanted = False
+            self.failure = value
+            self.stop_by = self.clock() + 2
+        elif topic == "running":
+            self.connected = True
+            logging.info(
+                "Мост запущен: %s → %s, параметры %s, буфер %s мс",
+                self.settings.source_name,
+                self.settings.output_name,
+                value,
+                self.settings.buffer_ms,
+            )
+            self.volume()
+            self.notify("running", value)
+        elif topic == "stats":
+            current = (value["under"], value["over"], value["flags"])
+            self.errors += sum(current) - sum(self.counts)
+            self.counts = current
+            if self.clock() - self.log_time >= 10:
+                self._log_counts()
+            self.notify("stats", value)
+        elif topic == "devices":
+            devices, skipped = value
+            logging.info(
+                "Обнаружены устройства: %s; пропущены: %s",
+                [(d.name, d.id) for d in devices],
+                skipped,
+            )
+            self.notify("devices", value)
+
+    def _log_counts(self):
+        if self.counts != self.logged_counts:
+            logging.warning(
+                "За сеанс: опустошений %d, переполнений %d, флагов PortAudio %d", *self.counts
+            )
+            self.logged_counts = self.counts
+        self.log_time = self.clock()
+
+    def _finished(self):
+        self._log_counts()
+        self.connected = False
+        if self.failure:
+            self.errors += 1
+            logging.warning("Ошибка WASAPI / устройства: %s", self.failure)
+        if self.mode == "run":
+            logging.info("Мост остановлен")
+        if self.wanted and self.settings.reconnect:
+            self.retry_at = self.clock() + self.settings.retry_seconds
+            self.notify(
+                "state",
+                f"{self.failure or 'Связь потеряна'} Повтор через {self.settings.retry_seconds} с.",
+            )
+        else:
+            self.wanted = False
+            self.notify("state", self.failure or "Остановлен")
+
+    def tick(self):
+        if self.process is None:
+            if self.retry_at is not None and self.clock() >= self.retry_at:
+                logging.info("Попытка восстановления")
+                self._launch("run")
+            return
+        alive = self.process.is_alive()
+        try:
+            while self.pipe.poll():
+                self._handle(*self.pipe.recv())
+        except (EOFError, OSError):
+            pass
+        if not alive:
+            if not self.failure and (self.process.exitcode or (self.mode == "run" and self.wanted)):
+                self.failure = "Звуковой процесс завершился."
+            self.process.join()
+            self.process.close()
+            self.pipe.close()
+            self.process = self.pipe = None
+            self._finished()
+        elif self.stop_by is not None:
+            if self.clock() >= self.stop_by:
+                self.process.terminate()
+        elif self.clock() - self.last_message > 12:
+            self.failure = "Драйвер WASAPI перестал отвечать."
+            self.process.terminate()
+
+    def close(self):
+        self.stop()
+        if self.process:
+            self.process.join(1)
+            if self.process.is_alive():
+                self.process.terminate()
+                self.process.join(2)
+            self.process.close()
+            self.pipe.close()
+            self.process = self.pipe = None
+            if self.mode == "run":
+                logging.info("Мост остановлен при выходе")
+        self._log_counts()

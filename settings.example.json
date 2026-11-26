@@ -1,0 +1,11 @@
+{
+  "source": "",
+  "output": "",
+  "source_name": "",
+  "output_name": "",
+  "buffer_ms": 30,
+  "volume": 50,
+  "muted": false,
+  "reconnect": true,
+  "retry_seconds": 3
+}
