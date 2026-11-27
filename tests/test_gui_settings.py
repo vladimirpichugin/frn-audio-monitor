@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from frn.devices import Device
+from frn.devices import CaptureDevice, Device
 from frn.gui import Window
 from frn.recovery import Supervisor
 from frn.settings import Settings
@@ -68,3 +68,38 @@ def test_ui_keeps_assigned_source_out_of_outputs(open_window, tmp_path):
     finally:
         window.close()
     assert Settings.load(tmp_path / "settings.json").gateway_ids == ["rig", "pc"]
+
+
+def test_switch_to_recording_without_tx_then_enable_both(open_window, tmp_path, monkeypatch):
+    window = open_window()
+    try:
+        devices = [
+            Device("rig", "Radio", 0, 48000, 2, 2, 48000, 2),
+            Device("pc", "Speakers", 1, 48000, 2, 3, 48000, 2),
+        ]
+        window.on_event("devices", (devices, []))
+        window.on_event("recordings", ([CaptureDevice("mic", "Line In", 4, 44100, 1)], []))
+        assert window.rows["recording"].instate(["disabled"])
+        window.mode.set("rx")
+        window.select_mode()
+        assert window.rows["source"].instate(["disabled"])
+        assert window.rows["recording"].instate(["readonly", "!disabled"])
+        for key, uid in (("recording", "mic"), ("output", "pc")):
+            window.rows[key].current(window.names[key].index(uid))
+            window.select(key)
+        starts = []
+        monkeypatch.setattr(window.bridge, "start", lambda: starts.append(window.settings.mode))
+        window.start()
+        window.mode.set("both")
+        window.select_mode()
+        assert window.settings.selection_error()
+        window.rows["source"].current(0)
+        window.select("source")
+        window.start()
+        assert starts == ["rx", "both"]
+        window.on_event("stats", {"peaks": {"TX": 8192, "RX": 16384}})
+        assert [v.get() for v in window.levels.values()] == [25, 50]
+    finally:
+        window.close()
+    saved = Settings.load(tmp_path / "settings.json")
+    assert (saved.mode, saved.recording, saved.recording_name) == ("both", "mic", "Line In")

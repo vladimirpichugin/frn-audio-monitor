@@ -3,7 +3,7 @@
 from contextlib import ExitStack
 from time import monotonic, sleep
 
-from .devices import enumerate_devices, resolve
+from .devices import enumerate_devices, enumerate_recordings, resolve_route
 
 STOP = -1
 
@@ -15,15 +15,17 @@ def worker(pipe, mode, settings, control):
         with pa.PyAudio() as audio:
             devices, skipped = enumerate_devices(audio)
             pipe.send(("devices", (devices, skipped)))
+            recordings = []
+            if mode == "scan" or settings.rx_enabled:
+                recordings, skipped = enumerate_recordings(audio)
+                pipe.send(("recordings", (recordings, skipped)))
             if mode == "run" and control.value != STOP:
                 try:
-                    source, output = resolve(
-                        devices, settings.source, settings.output, settings.gateway_ids
-                    )
+                    sources, output = resolve_route(devices, recordings, settings)
                 except ValueError as exc:
                     pipe.send(("invalid", str(exc)))
                     return
-                stream(audio, pipe, settings, source, output, control)
+                stream(audio, pipe, settings, sources, output, control)
     except (EOFError, BrokenPipeError):
         return
     except Exception as exc:
@@ -35,43 +37,59 @@ def worker(pipe, mode, settings, control):
         pipe.close()
 
 
-def stream(audio, pipe, settings, source, output, control):
+def stream(audio, pipe, settings, sources, output, control):
+    import audioop
+
     import pyaudiowpatch as pa
     from pycaw.utils import AudioUtilities
 
     from .audio import AudioBuffer, front_pair, to_speakers
 
     devices = AudioUtilities.GetDeviceEnumerator()
-    endpoints = [devices.GetDevice(d.id) for d in (source, output)]
-    buffer = AudioBuffer(
-        source.capture_rate,
-        min(2, source.capture_channels),
-        output.rate,
-        min(2, output.channels),
-        settings.buffer_ms,
-    )
+    endpoints = [(devices.GetDevice(d.id), d.name) for d in (*sources.values(), output)]
+    buffers = {
+        key: AudioBuffer(
+            source.rate,
+            min(2, source.channels),
+            output.rate,
+            min(2, output.channels),
+            settings.buffer_ms,
+        )
+        for key, source in sources.items()
+    }
 
-    def capture(data, frames, times, status):
-        buffer.put(front_pair(data, source.capture_channels), status)
-        return None, pa.paContinue
+    def capture_callback(buffer, channels):
+        def capture(data, frames, times, status):
+            buffer.put(front_pair(data, channels), status)
+            return None, pa.paContinue
+
+        return capture
 
     def render(data, frames, times, status):
-        buffer.volume(control.value, False)
-        return to_speakers(buffer.take(frames, status), output.channels), pa.paContinue
+        # Keep headroom for two full-scale inputs and count output flags once per callback.
+        volume = control.value / len(buffers)
+        mixed = None
+        for buffer in buffers.values():
+            buffer.volume(volume, False)
+            pcm = buffer.take(frames, status if mixed is None else 0)
+            mixed = pcm if mixed is None else audioop.add(mixed, pcm, 2)
+        return to_speakers(mixed, output.channels), pa.paContinue
 
     with ExitStack() as stack:
-        inp = stack.enter_context(
-            audio.open(
-                format=pa.paInt16,
-                input=True,
-                start=False,
-                rate=source.capture_rate,
-                channels=source.capture_channels,
-                frames_per_buffer=max(1, source.capture_rate // 100),
-                input_device_index=source.loopback,
-                stream_callback=capture,
+        inputs = {}
+        for key, source in sources.items():
+            inputs[key] = stack.enter_context(
+                audio.open(
+                    format=pa.paInt16,
+                    input=True,
+                    start=False,
+                    rate=source.rate,
+                    channels=source.channels,
+                    frames_per_buffer=max(1, source.rate // 100),
+                    input_device_index=source.index,
+                    stream_callback=capture_callback(buffers[key], source.channels),
+                )
             )
-        )
         out = stack.enter_context(
             audio.open(
                 format=pa.paInt16,
@@ -86,19 +104,17 @@ def stream(audio, pipe, settings, source, output, control):
         )
         if control.value == STOP:
             return
-        inp.start_stream()
+        for inp in inputs.values():
+            inp.start_stream()
         out.start_stream()
         pipe.send(
             (
                 "running",
-                (
-                    source.capture_rate,
-                    source.capture_channels,
-                    output.rate,
-                    output.channels,
-                    round(inp.get_input_latency() * 1000),
-                    round(out.get_output_latency() * 1000),
-                ),
+                {
+                    key: (d.rate, d.channels, round(inputs[key].get_input_latency() * 1000))
+                    for key, d in sources.items()
+                }
+                | {"out": (output.rate, output.channels, round(out.get_output_latency() * 1000))},
             )
         )
         next_check = monotonic()
@@ -107,13 +123,19 @@ def stream(audio, pipe, settings, source, output, control):
             if now >= next_check:
                 if now - next_check > 6:
                     raise OSError("Длительная пауза системы. Требуется повторное открытие WASAPI.")
-                for endpoint, d in zip(endpoints, (source, output), strict=True):
+                for endpoint, name in endpoints:
                     if endpoint.GetState() != 1:
-                        raise OSError(f"Отключено устройство «{d.name}»")
-                if not inp.is_active() or not out.is_active() or now - buffer.output_time > 5:
+                        raise OSError(f"Отключено устройство «{name}»")
+                if not all(s.is_active() for s in (*inputs.values(), out)) or any(
+                    now - b.output_time > 5 for b in buffers.values()
+                ):
                     raise OSError(
                         "Поток WASAPI остановлен или устройство перестало принимать звук."
                     )
                 next_check = now + 1
-            pipe.send(("stats", buffer.snapshot()))
+            snapshots = {key: b.snapshot() for key, b in buffers.items()}
+            totals = {
+                key: sum(s[key] for s in snapshots.values()) for key in ("under", "over", "flags")
+            }
+            pipe.send(("stats", totals | {"peaks": {k: s["peak"] for k, s in snapshots.items()}}))
             sleep(0.15)

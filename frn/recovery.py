@@ -89,7 +89,14 @@ class Supervisor:
             self.connected = True
             logging.info(
                 "Мост запущен: %s → %s, параметры %s, буфер %s мс",
-                self.settings.source_name,
+                " + ".join(
+                    label
+                    for label, enabled in (
+                        (f"TX {self.settings.source_name}", self.settings.tx_enabled),
+                        (f"RX {self.settings.recording_name}", self.settings.rx_enabled),
+                    )
+                    if enabled
+                ),
                 self.settings.output_name,
                 value,
                 self.settings.buffer_ms,
@@ -102,14 +109,15 @@ class Supervisor:
             if self.clock() - self.log_time >= 10:
                 self._log_counts()
             self.notify("stats", value)
-        elif topic == "devices":
+        elif topic in ("devices", "recordings"):
             devices, skipped = value
             logging.info(
-                "Обнаружены устройства: %s; пропущены: %s",
+                "Обнаружены устройства %s: %s; пропущены: %s",
+                "записи" if topic == "recordings" else "воспроизведения",
                 [(d.name, d.id) for d in devices],
                 skipped,
             )
-            self.notify("devices", value)
+            self.notify(topic, value)
 
     def _log_counts(self):
         if self.counts != self.logged_counts:

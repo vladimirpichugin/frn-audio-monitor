@@ -111,6 +111,15 @@ def test_settings_roundtrip_and_invalid_values(tmp_path):
     assert Settings.load(path) == Settings()
 
 
+@pytest.mark.parametrize("extra", [{}, {"mode": "invalid"}, {"mode": 1}])
+def test_legacy_or_invalid_mode_only_enables_tx(tmp_path, extra):
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"source": "rig", "output": "pc", **extra}))
+    settings = Settings.load(path)
+    assert settings.tx_enabled and not settings.rx_enabled and not settings.selection_error()
+    assert settings.gateway_ids == ["rig"]
+
+
 def test_reconnect_timer_manual_stop_and_no_retry_on_disabled(monkeypatch):
     now = [20.0]
     bridge = Supervisor(Settings(), lambda *_: None, lambda: now[0])
@@ -150,6 +159,7 @@ def test_spawned_worker_enumerates_and_handles_unavailable_usb(action):
             time.sleep(0.03)
         assert bridge.process is None
         assert any(key == "devices" for key, _ in events)
+        assert any(key == "recordings" for key, _ in events) == (action == "scan")
         assert bridge.errors == int(action == "start")
     finally:
         bridge.close()

@@ -8,7 +8,7 @@ import pystray
 from PIL import ImageTk
 
 from .recovery import Supervisor
-from .settings import BUFFER_MS, RETRY_SECONDS, Settings
+from .settings import BUFFER_MS, MODES, RETRY_SECONDS, Settings
 from .windows import APP, icon_image, launches_at_login, set_launch_at_login
 
 
@@ -19,8 +19,9 @@ class Window:
         self.config_path = directory / "settings.json"
         self.settings = Settings.load(self.config_path)
         self.bridge = Supervisor(self.settings, self.on_event)
-        self.start_after_scan = startup and self.settings.source and self.settings.output
+        self.start_after_scan = startup and not self.settings.selection_error()
         self.devices = []
+        self.recordings = []
         self.rows = {}
         self.names = {}
         self.actions = queue.SimpleQueue()
@@ -36,7 +37,8 @@ class Window:
         self.login = tk.BooleanVar(value=launches_at_login())
         self.buffer_ms = tk.StringVar(value=str(self.settings.buffer_ms))
         self.retry = tk.StringVar(value=str(self.settings.retry_seconds))
-        self.level = tk.DoubleVar(value=0)
+        self.levels = {key: tk.DoubleVar(value=0) for key in ("TX", "RX")}
+        self.mode = tk.StringVar(value=self.settings.mode)
         self.errors = tk.StringVar(value="0")
         root.title(APP)
         root.configure(bg="#edf2f4")
@@ -62,9 +64,6 @@ class Window:
             fg="white",
             font=("Segoe UI", 17, "bold"),
         ).pack(side="left")
-        tk.Label(
-            header, text="TX  /  WASAPI", bg="#163747", fg="#8edfc9", font=("Segoe UI", 10)
-        ).pack(side="right")
         body = ttk.Frame(root, padding=(16, 10, 16, 12))
         body.grid(sticky="nsew")
         body.columnconfigure(0, weight=1)
@@ -72,8 +71,23 @@ class Window:
         route = ttk.LabelFrame(body, text="Звуковой маршрут", padding=(12, 6, 12, 10))
         route.grid(row=0, column=0, sticky="ew")
         route.columnconfigure(1, weight=1)
+        ttk.Label(route, text="Слушать").grid(row=0, column=0, sticky="w")
+        modes = ttk.Frame(route)
+        modes.grid(row=0, column=1, sticky="w")
+        self.mode_buttons = []
+        for key, title in MODES.items():
+            button = ttk.Radiobutton(
+                modes, text=title, value=key, variable=self.mode, command=self.select_mode
+            )
+            button.pack(side="left", padx=(0, 6))
+            self.mode_buttons.append(button)
         for row, (key, title) in enumerate(
-            [("source", "Источник TX · Loopback"), ("output", "Динамики прослушивания")]
+            [
+                ("source", "Выход радиошлюза · TX"),
+                ("recording", "Устройство записи · RX"),
+                ("output", "Динамики прослушивания"),
+            ],
+            start=1,
         ):
             ttk.Label(route, text=title).grid(row=row, column=0, sticky="w", padx=(0, 14), pady=4)
             box = ttk.Combobox(route, state="readonly", width=43)
@@ -81,7 +95,13 @@ class Window:
             box.bind("<<ComboboxSelected>>", lambda e, k=key: self.select(k))
             self.rows[key] = box
         actions = ttk.Frame(route)
-        actions.grid(row=2, columnspan=2, sticky="ew", pady=(8, 0))
+        self.rx_hint = ttk.Label(
+            route,
+            text="Для RX снимите в Windows флажок «Прослушивать с данного устройства», чтобы избежать эха.",
+            wraplength=530,
+        )
+        self.rx_hint.grid(row=4, columnspan=2, sticky="w", pady=(2, 0))
+        actions.grid(row=5, columnspan=2, sticky="ew", pady=(8, 0))
         self.start_btn = ttk.Button(actions, text="Запустить мост", command=self.start)
         self.stop_btn = ttk.Button(actions, text="Остановить мост", command=self.bridge.stop)
         self.refresh_btn = ttk.Button(
@@ -94,18 +114,21 @@ class Window:
         monitor = ttk.LabelFrame(body, text="Локальное прослушивание", padding=(12, 6, 12, 10))
         monitor.grid(row=1, column=0, sticky="ew", pady=(9, 0))
         monitor.columnconfigure(1, weight=1)
-        ttk.Label(monitor, text="Входной уровень").grid(row=0, column=0, sticky="w", padx=(0, 12))
-        ttk.Progressbar(monitor, variable=self.level, maximum=100).grid(
-            row=0, column=1, columnspan=2, sticky="ew"
-        )
-        ttk.Label(monitor, text="Громкость").grid(row=1, column=0, sticky="w")
+        for row, (key, level) in enumerate(self.levels.items()):
+            ttk.Label(monitor, text=f"Уровень {key}").grid(
+                row=row, column=0, sticky="w", padx=(0, 12)
+            )
+            ttk.Progressbar(monitor, variable=level, maximum=100).grid(
+                row=row, column=1, columnspan=2, sticky="ew", pady=2
+            )
+        ttk.Label(monitor, text="Громкость").grid(row=2, column=0, sticky="w")
         ttk.Scale(
             monitor, from_=0, to=100, command=self.on_volume, value=self.settings.volume
-        ).grid(row=1, column=1, sticky="ew", pady=5)
-        ttk.Label(monitor, textvariable=self.volume_text, width=6, anchor="e").grid(row=1, column=2)
+        ).grid(row=2, column=1, sticky="ew", pady=5)
+        ttk.Label(monitor, textvariable=self.volume_text, width=6, anchor="e").grid(row=2, column=2)
         ttk.Checkbutton(
             monitor, text="Отключить локальный звук", variable=self.muted, command=self.on_volume
-        ).grid(row=2, column=1, columnspan=2, sticky="w")
+        ).grid(row=3, column=1, columnspan=2, sticky="w")
 
         options = ttk.LabelFrame(body, text="Параметры", padding=(12, 6, 12, 10))
         options.grid(row=2, column=0, sticky="ew", pady=(9, 0))
@@ -198,28 +221,44 @@ class Window:
             logging.exception("Сохранение настроек")
 
     def populate(self):
-        available = {d.id for d in self.devices}
         for key, box in self.rows.items():
             selected = getattr(self.settings, key)
             old_name = getattr(self.settings, key + "_name")
-            candidates = {
-                d.id: d.name
-                for d in self.devices
-                if (
-                    not d.is_gateway(self.settings.gateway_ids)
-                    if key == "output"
-                    else d.loopback is not None
-                )
-            }
+            devices = self.recordings if key == "recording" else self.devices
+            available = {d.id for d in devices}
+            if key == "source":
+                devices = [d for d in devices if d.loopback is not None]
+            elif key == "output":
+                devices = [d for d in devices if not d.is_gateway(self.settings.gateway_ids)]
+            candidates = {d.id: d.name for d in devices}
             if (
                 selected
                 and selected not in available
-                and (key == "source" or selected not in self.settings.gateway_ids)
+                and (key != "output" or selected not in self.settings.gateway_ids)
             ):
                 candidates[selected] = (old_name or selected) + " (недоступно)"
             self.names[key] = list(candidates)
             box.configure(values=list(candidates.values()))
             box.set(candidates.get(selected, ""))
+
+    def select_mode(self):
+        self.edit_settings(mode=self.mode.get())
+        self.route_state()
+
+    def route_state(self):
+        busy = bool(self.bridge.process or self.bridge.wanted)
+        for button in self.mode_buttons:
+            button.state(["disabled"] if busy else ["!disabled"])
+        for key, enabled in (
+            ("source", self.settings.tx_enabled),
+            ("recording", self.settings.rx_enabled),
+            ("output", True),
+        ):
+            self.rows[key].configure(state="readonly" if enabled and not busy else "disabled")
+        if self.settings.rx_enabled:
+            self.rx_hint.grid()
+        else:
+            self.rx_hint.grid_remove()
 
     def select(self, key):
         index = self.rows[key].current()
@@ -227,7 +266,8 @@ class Window:
             return
         uid = self.names[key][index]
         changes = {key: uid}
-        device = next((d for d in self.devices if d.id == uid), None)
+        devices = self.recordings if key == "recording" else self.devices
+        device = next((d for d in devices if d.id == uid), None)
         if device:
             changes[key + "_name"] = device.name
         if key == "source":
@@ -238,9 +278,9 @@ class Window:
         self.populate()
 
     def start(self):
-        if not self.settings.source or not self.settings.output:
-            messagebox.showinfo(APP, "Выберите источник TX и динамики прослушивания.")
-        elif self.settings.source == self.settings.output:
+        if error := self.settings.selection_error():
+            messagebox.showinfo(APP, error)
+        elif self.settings.tx_enabled and self.settings.source == self.settings.output:
             messagebox.showwarning(APP, "Источник и динамики совпадают. Выберите другой выход.")
         else:
             # A transient read error at startup must not erase a previously assigned gateway.
@@ -263,16 +303,26 @@ class Window:
             self.bridge.start()
 
     def on_event(self, topic, value):
-        if topic == "devices":
-            self.devices, skipped = value
+        if topic in ("devices", "recordings"):
+            devices, skipped = value
+            if topic == "recordings":
+                self.recordings = devices
+            else:
+                self.devices = devices
             self.populate()
             if skipped:
                 logging.warning("Проверьте уникальность имён устройств в Windows: %s", skipped)
         elif topic == "stats":
-            self.level.set(100 * value["peak"] / 32768)
+            for key, level in self.levels.items():
+                level.set(100 * value["peaks"].get(key, 0) / 32768)
         elif topic == "running":
-            rate, channels, out_rate, out_channels, *_ = value
-            self.details.set(f"{rate} Гц · {channels} кан.  →  {out_rate} Гц · {out_channels} кан.")
+            formats = [
+                f"{key} {rate} Гц · {channels} кан."
+                for key, (rate, channels, _) in value.items()
+                if key != "out"
+            ]
+            out_rate, out_channels, _ = value["out"]
+            self.details.set(" + ".join(formats) + f"  →  {out_rate} Гц · {out_channels} кан.")
             self.status.set("Мост работает")
             self.dot.configure(fg="#10826b")
         elif topic == "state":
@@ -285,7 +335,8 @@ class Window:
             self.status.set(value)
             self.details.set("—")
             self.dot.configure(fg="#ad671f" if self.bridge.wanted else "#707b84")
-            self.level.set(0)
+            for level in self.levels.values():
+                level.set(0)
 
     def tick(self):
         self.bridge.tick()
@@ -295,8 +346,8 @@ class Window:
         busy = bool(self.bridge.process or self.bridge.wanted)
         for widget in (self.start_btn, self.refresh_btn):
             widget.state(["disabled"] if busy else ["!disabled"])
-        for widget in (*self.rows.values(), self.buffer_box):
-            widget.configure(state="disabled" if busy else "readonly")
+        self.route_state()
+        self.buffer_box.configure(state="disabled" if busy else "readonly")
         self.stop_btn.state(["!disabled"] if self.bridge.wanted else ["disabled"])
         self.errors.set(str(self.bridge.errors))
         while not self.actions.empty():
