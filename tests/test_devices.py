@@ -1,6 +1,6 @@
 import pytest
 
-from frn.devices import match_devices, resolve
+from frn.devices import match_devices, match_recordings, resolve, resolve_route
 from frn.settings import Settings
 
 
@@ -77,3 +77,34 @@ def test_adapter_name_protects_renamed_usb_before_assignment():
     )
     with pytest.raises(ValueError, match="радиошлюза"):
         resolve(devices, "pc", "rig")
+
+
+def test_recording_match_excludes_render_loopback_and_ambiguous_inputs():
+    mic = dict(record("Input", 7), maxOutputChannels=0, maxInputChannels=1)
+    endpoints = [("mic", "Input"), ("amb", "Duplicate"), ("missing", "Other")]
+    records = [
+        record("Input", 1),
+        record("Other", 2, True),
+        mic,
+        dict(mic, name="Duplicate", index=3),
+        dict(mic, name="Duplicate", index=4),
+    ]
+    devices, skipped = match_recordings(endpoints, records)
+    assert [(d.id, d.index, d.rate, d.channels) for d in devices] == [("mic", 7, 48000, 1)]
+    assert skipped == ["Duplicate", "Other"]
+    assert not match_recordings([("x", "Input"), ("y", "Input")], [mic])[0]
+
+
+def test_rx_uses_saved_endpoint_after_reconnect_and_protects_gateway_in_rx_only():
+    mic = dict(record("Input", 7), maxOutputChannels=0, maxInputChannels=1)
+    settings = Settings(mode="rx", output="b", recording="mic", gateway_ids=["a"])
+    for index in (7, 19):
+        inputs, _ = match_recordings([("mic", "Input")], [dict(mic, index=index)])
+        sources, output = resolve_route(catalog(0), inputs, settings)
+        assert list(sources) == ["RX"] and sources["RX"].index == index and output.id == "b"
+    renamed_id, _ = match_recordings([("new", "Input")], [mic])
+    with pytest.raises(OSError, match="RX"):
+        resolve_route(catalog(0), renamed_id, settings)
+    settings.output = "a"
+    with pytest.raises(ValueError, match="радиошлюза"):
+        resolve_route(catalog(0), inputs, settings)

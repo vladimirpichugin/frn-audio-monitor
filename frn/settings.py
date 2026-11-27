@@ -6,6 +6,7 @@ from pathlib import Path
 
 BUFFER_MS = (20, 30, 40, 60, 80)
 RETRY_SECONDS = (1, 2, 3, 5, 10, 30)
+MODES = {"tx": "TX · из сети в эфир", "rx": "RX · из эфира на сервер", "both": "TX и RX"}
 
 
 @dataclass
@@ -20,6 +21,28 @@ class Settings:
     reconnect: bool = True
     retry_seconds: int = 3
     gateway_ids: list[str] = field(default_factory=list)
+    mode: str = "tx"
+    recording: str = ""
+    recording_name: str = ""
+
+    @property
+    def tx_enabled(self):
+        return self.mode in ("tx", "both")
+
+    @property
+    def rx_enabled(self):
+        return self.mode in ("rx", "both")
+
+    def selection_error(self):
+        if self.mode not in MODES:
+            return "Выберите режим прослушивания."
+        if self.tx_enabled and not self.source:
+            return "Выберите выход радиошлюза для TX."
+        if self.rx_enabled and not self.recording:
+            return "Выберите устройство записи для RX."
+        if not self.output:
+            return "Выберите динамики прослушивания."
+        return ""
 
     def __post_init__(self):
         self.remember_gateway(self.source)
@@ -45,6 +68,8 @@ class Settings:
                     setattr(result, field.name, value)
             # The saved TX source is the assigned gateway in older configurations.
             result.remember_gateway(result.source)
+            if result.mode not in MODES:
+                result.mode = cls.mode
             result.volume = min(100, max(0, result.volume))
             if result.buffer_ms not in BUFFER_MS:
                 result.buffer_ms = cls.buffer_ms
