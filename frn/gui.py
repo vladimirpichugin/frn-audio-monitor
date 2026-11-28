@@ -38,6 +38,7 @@ class Window:
         self.buffer_ms = tk.StringVar(value=str(self.settings.buffer_ms))
         self.retry = tk.StringVar(value=str(self.settings.retry_seconds))
         self.levels = {key: tk.DoubleVar(value=0) for key in ("TX", "RX")}
+        self.buffer_stats = tk.StringVar()
         self.mode = tk.StringVar(value=self.settings.mode)
         self.errors = tk.StringVar(value="0")
         root.title(APP)
@@ -164,6 +165,9 @@ class Window:
         self.dot.grid(row=0, column=0, padx=(0, 5), sticky="nw")
         ttk.Label(state, textvariable=self.status, wraplength=530).grid(row=0, column=1, sticky="w")
         ttk.Label(state, textvariable=self.details).grid(row=1, column=1, sticky="w")
+        ttk.Label(state, textvariable=self.buffer_stats, justify="left").grid(
+            row=2, column=1, sticky="w"
+        )
         footer = ttk.Frame(body)
         footer.grid(row=4, column=0, sticky="ew", pady=(6, 0))
         ttk.Label(footer, text="Ошибки потока  ").pack(side="left")
@@ -313,8 +317,16 @@ class Window:
             if skipped:
                 logging.warning("Проверьте уникальность имён устройств в Windows: %s", skipped)
         elif topic == "stats":
+            lines = []
             for key, level in self.levels.items():
-                level.set(100 * value["peaks"].get(key, 0) / 32768)
+                buf = value["buffers"].get(key)
+                level.set(100 * buf["peak"] / 32768 if buf else 0)
+                if buf:
+                    lines.append(
+                        f"{key} · {buf['queued_ms']:.1f} мс · {buf['ppm']:+d} ppm · "
+                        f"опустошений {buf['under']} · переполнений {buf['over']} · флагов {buf['flags']}"
+                    )
+            self.buffer_stats.set("\n".join(lines))
         elif topic == "running":
             formats = [
                 f"{key} {rate} Гц · {channels} кан."
@@ -326,6 +338,8 @@ class Window:
             self.status.set("Мост работает")
             self.dot.configure(fg="#10826b")
         elif topic == "state":
+            if value in ("Подключение…", "Поиск устройств…"):
+                self.buffer_stats.set("")
             if value == "Остановлен" and self.bridge.mode == "scan":
                 value = (
                     "Выберите устройства для прослушивания."

@@ -65,13 +65,16 @@ def stream(audio, pipe, settings, sources, output, control):
 
         return capture
 
+    output_flags = 0
+
     def render(data, frames, times, status):
-        # Keep headroom for two full-scale inputs and count output flags once per callback.
+        nonlocal output_flags
+        output_flags += bool(status)
         volume = control.value / len(buffers)
         mixed = None
         for buffer in buffers.values():
             buffer.volume(volume, False)
-            pcm = buffer.take(frames, status if mixed is None else 0)
+            pcm = buffer.take(frames)
             mixed = pcm if mixed is None else audioop.add(mixed, pcm, 2)
         return to_speakers(mixed, output.channels), pa.paContinue
 
@@ -133,9 +136,13 @@ def stream(audio, pipe, settings, sources, output, control):
                         "Поток WASAPI остановлен или устройство перестало принимать звук."
                     )
                 next_check = now + 1
-            snapshots = {key: b.snapshot() for key, b in buffers.items()}
-            totals = {
-                key: sum(s[key] for s in snapshots.values()) for key in ("under", "over", "flags")
-            }
-            pipe.send(("stats", totals | {"peaks": {k: s["peak"] for k, s in snapshots.items()}}))
+            pipe.send(
+                (
+                    "stats",
+                    {
+                        "buffers": {k: b.snapshot() for k, b in buffers.items()},
+                        "output_flags": output_flags,
+                    },
+                )
+            )
             sleep(0.15)

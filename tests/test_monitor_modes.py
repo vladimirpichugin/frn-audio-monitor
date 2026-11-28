@@ -55,8 +55,11 @@ def test_worker_callbacks_route_mix_and_mute(monkeypatch, mode, indices, expecte
             control.value = 0
             assert render(None, 480, {}, 0)[0] == bytes(480 * 4)
         elif topic == "stats":
-            assert value["peaks"] == {k: 10000 if k == "TX" else 6000 for k in sources}
-            assert value["flags"] == 1
+            assert {k: b["peak"] for k, b in value["buffers"].items()} == {
+                k: 10000 if k == "TX" else 6000 for k in sources
+            }
+            assert value["output_flags"] == 1
+            assert all(b["flags"] == 0 for b in value["buffers"].values())
             control.value = STOP
 
     sources, output = route(settings)

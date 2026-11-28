@@ -97,8 +97,17 @@ def test_switch_to_recording_without_tx_then_enable_both(open_window, tmp_path, 
         window.select("source")
         window.start()
         assert starts == ["rx", "both"]
-        window.on_event("stats", {"peaks": {"TX": 8192, "RX": 16384}})
+        base = dict(queued_ms=30, ppm=20, over=0, under=0, flags=0)
+        window.on_event(
+            "stats",
+            {
+                "buffers": {"TX": dict(base, peak=8192), "RX": dict(base, peak=16384, over=3)},
+                "output_flags": 0,
+            },
+        )
         assert [v.get() for v in window.levels.values()] == [25, 50]
+        tx, rx = window.buffer_stats.get().splitlines()
+        assert "переполнений 0" in tx and "переполнений 3" in rx
     finally:
         window.close()
     saved = Settings.load(tmp_path / "settings.json")

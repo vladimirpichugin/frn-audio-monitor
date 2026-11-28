@@ -21,6 +21,7 @@ class Supervisor:
         self.errors = 0
         self.counts = (0, 0, 0)
         self.logged_counts = self.counts
+        self.latest_stats = None
         self.log_time = 0.0
         self.connected = False
         self.last_message = 0.0
@@ -28,6 +29,8 @@ class Supervisor:
     def _launch(self, mode):
         self.mode, self.failure = mode, ""
         self.counts = self.logged_counts = (0, 0, 0)
+        self.latest_stats = None
+        self.log_time = self.clock()
         self.retry_at = self.stop_by = None
         self.connected = False
         self.last_message = self.clock()
@@ -103,10 +106,17 @@ class Supervisor:
             )
             self.notify("running", value)
         elif topic == "stats":
-            current = (value["under"], value["over"], value["flags"])
+            self.latest_stats = value
+            buffers = value["buffers"].values()
+            current = (
+                sum(b["under"] for b in buffers),
+                sum(b["over"] for b in buffers),
+                sum(b["flags"] for b in buffers) + value["output_flags"],
+            )
             self.errors += sum(current) - sum(self.counts)
             self.counts = current
-            if self.clock() - self.log_time >= 10:
+            interval = 10 if current != self.logged_counts else 60
+            if self.clock() - self.log_time >= interval:
                 self._log_counts()
             self.notify("stats", value)
         elif topic in ("devices", "recordings"):
@@ -120,15 +130,26 @@ class Supervisor:
             self.notify(topic, value)
 
     def _log_counts(self):
-        if self.counts != self.logged_counts:
-            logging.warning(
-                "За сеанс: опустошений %d, переполнений %d, флагов PortAudio %d", *self.counts
+        if self.latest_stats is None:
+            return
+        log = logging.info if self.counts == self.logged_counts else logging.warning
+        for key, buf in self.latest_stats["buffers"].items():
+            log(
+                "%s: очередь %.1f мс, коррекция %+d ppm, опустошений %d, переполнений %d, флагов входа %d",
+                key,
+                buf["queued_ms"],
+                buf["ppm"],
+                buf["under"],
+                buf["over"],
+                buf["flags"],
             )
-            self.logged_counts = self.counts
+        log("Общий выход: флагов PortAudio %d", self.latest_stats["output_flags"])
+        self.logged_counts = self.counts
         self.log_time = self.clock()
 
     def _finished(self):
         self._log_counts()
+        self.latest_stats = None
         self.connected = False
         if self.failure:
             self.errors += 1

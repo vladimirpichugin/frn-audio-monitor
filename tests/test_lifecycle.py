@@ -111,6 +111,18 @@ def test_settings_roundtrip_and_invalid_values(tmp_path):
     assert Settings.load(path) == Settings()
 
 
+def test_buffer_log_separates_rx_tx_and_shared_output(caplog):
+    bridge = Supervisor(Settings(), lambda *_: None, clock=lambda: 11.0)
+    clean = dict(under=0, over=0, flags=0, queued_ms=30.0, ppm=0)
+    report = dict(buffers={"TX": clean, "RX": dict(clean, over=7, ppm=310)}, output_flags=2)
+    bridge._handle("stats", report)
+    bridge._handle("stats", report)
+    assert bridge.errors == 9
+    assert "TX: очередь 30.0 мс, коррекция +0 ppm, опустошений 0, переполнений 0" in caplog.text
+    assert "RX: очередь 30.0 мс, коррекция +310 ppm, опустошений 0, переполнений 7" in caplog.text
+    assert "Общий выход: флагов PortAudio 2" in caplog.text
+
+
 @pytest.mark.parametrize("extra", [{}, {"mode": "invalid"}, {"mode": 1}])
 def test_legacy_or_invalid_mode_only_enables_tx(tmp_path, extra):
     path = tmp_path / "settings.json"

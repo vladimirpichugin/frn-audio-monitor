@@ -3,7 +3,7 @@ import struct
 
 import pytest
 
-from frn.audio import AudioBuffer, front_pair, to_speakers
+from frn.audio import AudioBuffer, ClockResampler, front_pair, to_speakers
 
 
 def test_native_multichannel_driver_uses_only_front_pair():
@@ -70,14 +70,47 @@ def test_underflow_reprime_and_overflow_discards_old_audio():
     assert len(buf.data) <= buf.target * 2
 
 
-@pytest.mark.parametrize("drift", [-1, 1])
-def test_independent_clocks_correct_without_xruns(drift):
-    buf = AudioBuffer(48000, 2, 48000, 2, 30)
-    buf.put(bytes(960 * 4))
-    for i in range(20000):
-        frames = 480 + (drift if i % 4 == 0 else 0)
-        buf.put(bytes(frames * 4))
+@pytest.mark.parametrize(
+    ("input_rate", "ppm"), [(48000, -4167), (48000, 4167), (44100, 520), (44100, -520)]
+)
+def test_independent_clocks_correct_without_xruns(input_rate, ppm):
+    buf = AudioBuffer(input_rate, 1, 48000, 2, 30)
+    buf.put(bytes(input_rate // 50 * 2))
+    # Separate hardware clocks deliver whole input packets. Vary their ordering
+    # at a few boundaries so the controller also sees one-packet scheduling jitter.
+    packet = bytes(input_rate // 100 * 2)
+    phase = 0
+    settled_ppm = []
+    for i in range(18000):
+        phase += 1_000_000 + ppm
+        while phase >= 1_000_000 and i % 127 != 1:
+            buf.put(packet)
+            phase -= 1_000_000
         assert len(buf.take(480)) == 480 * 4
+        # Average two minutes after settling: at 520 ppm the clocks gain
+        # only one full callback every 19 s.
+        if i >= 6000:
+            settled_ppm.append(buf.correction_ppm)
     assert buf.overruns == buf.underruns == 0
-    assert (buf.inserted if drift < 0 else buf.removed) > 1000
-    assert len(buf.data) <= 2 * buf.target * 4
+    assert abs(sum(settled_ppm) / len(settled_ppm) - ppm) < 200
+    assert buf.snapshot()["queued_ms"] <= 40
+
+
+@pytest.mark.parametrize("rate", [44100, 48000])
+def test_resampler_changes_ratio_continuously_across_packet_boundaries(rate):
+    coarse = ClockResampler(rate, 48000, 2)
+    fine = ClockResampler(rate, 48000, 2)
+    output = bytearray()
+    for i, ppm in enumerate((0, 0, 1300, 2600, 0, -3000, 20)):
+        # A ramp with a different slope on each channel exposes a dropped or
+        # duplicated frame at a ratio change, even on a constant DC background.
+        block = b"".join(struct.pack("<hh", n * 10, -n * 8) for n in range(i * 320, (i + 1) * 320))
+        rendered = coarse.convert(block, ppm)
+        assert rendered == b"".join(
+            fine.convert(block[p : p + 92], ppm) for p in range(0, len(block), 92)
+        )
+        output.extend(rendered)
+    samples = list(struct.iter_unpack("<hh", output))
+    for a, b in zip(samples[:-1], samples[1:], strict=True):
+        assert 8 <= b[0] - a[0] <= 11
+        assert 6 <= a[1] - b[1] <= 9
